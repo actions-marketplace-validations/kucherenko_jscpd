@@ -126,10 +126,11 @@ pub fn sources(roots: &[PathBuf], no_gitignore: bool) -> Sources {
         let mut walk = ignore::WalkBuilder::new(root);
         walk.git_ignore(!no_gitignore).filter_entry(|entry| {
             !(entry.file_type().is_some_and(|t| t.is_dir())
-                && matches!(
-                    entry.file_name().to_string_lossy().as_ref(),
-                    ".git" | "target" | "node_modules"
-                ))
+                && (cpd_finder::walker::is_vcs_dir(entry.file_name())
+                    || matches!(
+                        entry.file_name().to_string_lossy().as_ref(),
+                        "target" | "node_modules"
+                    )))
         });
         for entry in walk.build().flatten() {
             let path = entry.path();
@@ -184,7 +185,7 @@ fn stats(findings: &[Finding], total_lines: u32) -> Stats {
         } else {
             (f64::from(dead_lines) / f64::from(total_lines)) * 100.0
         },
-        detection_date: crate::analyze::now_iso8601(),
+        detection_date: cpd_core::time::now_iso8601(),
     }
 }
 
@@ -300,7 +301,7 @@ fn finding_of(
     if !roots.is_empty() && !roots.iter().any(|root| absolute.starts_with(root)) {
         return None;
     }
-    let path = roots
+    let path = crate::analyze::report_roots(roots)
         .iter()
         .find_map(|root| absolute.strip_prefix(root).ok())
         .unwrap_or(&absolute)

@@ -91,9 +91,16 @@ impl Analyzer for JsAnalyzer {
         {
             return;
         }
+        // A config outside the scan is not written from the scanned folder, so
+        // a file it finds, too big to read say, is the one it means.
         if index
             .against_roots(rest, |base| candidates(index, base))
             .is_some()
+            && (index.in_scan(importer)
+                || !self
+                    .imported_files(&import.specifier, importer, index)
+                    .iter()
+                    .any(|file| file.is_file()))
         {
             import.specifier = format!("/{rest}");
         }
@@ -106,9 +113,10 @@ impl Analyzer for JsAnalyzer {
             return Vec::new();
         };
         let directory = normalize(&from_dir.join(directory));
-        // A glob that resolved to a scan root would make the whole project an
-        // edge of one import; a bundler would refuse it too.
-        if index.roots().iter().any(|root| root == &directory) {
+        // A glob that resolved to the scan root around the importer would make
+        // the whole project an edge of one import; a bundler would refuse it
+        // too. A config above the root names one folder of its project.
+        if importer.starts_with(&directory) && index.roots().contains(&directory) {
             return Vec::new();
         }
         // `*` stays within one path segment, as it does for the bundler, so
@@ -141,12 +149,6 @@ impl Analyzer for JsAnalyzer {
             // An ambient declaration file is never imported by anything; the
             // compiler picks it up from the project configuration.
             "**/*.d.{ts,mts,cts}",
-            // Anything a build tool loads by name rather than by import.
-            "**/*.config.{js,jsx,mjs,cjs,ts,tsx,mts,cts}",
-            "**/.*rc.{js,mjs,cjs,ts}",
-            // The same rule as `*.config.*`, for the naming people actually
-            // use when one build has several configs: `webpack.prod.js`.
-            "**/{webpack,rollup,vite,esbuild,rspack}.*.{js,mjs,cjs,ts,mts,cts}",
             // Framework file-system routing: the framework imports these, no
             // file does.
             "**/pages/**/*.{js,jsx,ts,tsx,vue,svelte,astro}",
@@ -161,6 +163,34 @@ impl Analyzer for JsAnalyzer {
             "**/service-worker.{js,ts}",
             "**/*.stories.{js,jsx,ts,tsx}",
         ]
+    }
+
+    fn config_globs(&self) -> &'static [&'static str] {
+        &[
+            // Anything a build tool loads by name rather than by import.
+            "**/*.config.{js,jsx,mjs,cjs,ts,tsx,mts,cts}",
+            "**/.*rc.{js,mjs,cjs,ts}",
+            // The same rule as `*.config.*`, for the naming people actually
+            // use when one build has several configs: `webpack.prod.js`.
+            "**/{webpack,rollup,vite,esbuild,rspack}.*.{js,mjs,cjs,ts,mts,cts}",
+        ]
+    }
+
+    fn imported_files(
+        &self,
+        specifier: &str,
+        importer: &Path,
+        index: &ModuleIndex,
+    ) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for base in named_paths(specifier, importer, index) {
+            files.push(base.clone());
+            files.extend(EXTENSIONS.iter().map(|ext| append_extension(&base, ext)));
+            let index_of = |ext| base.join(format!("index.{ext}"));
+            files.extend(EXTENSIONS.iter().map(index_of));
+            files.extend(rewrite_js_extension_to_ts(&base));
+        }
+        files
     }
 
     fn test_globs(&self) -> &'static [&'static str] {
@@ -343,6 +373,38 @@ fn resolve_js(specifier: &str, importer: &Path, index: &ModuleIndex) -> Option<M
         return index.against_roots(specifier, |base| candidates(index, base));
     }
     None
+}
+
+/// The paths [`resolve_js`] tries for a specifier, for a file no index holds.
+fn named_paths(specifier: &str, importer: &Path, index: &ModuleIndex) -> Vec<PathBuf> {
+    let specifier = specifier
+        .split_once('?')
+        .map_or(specifier, |(path, _)| path);
+    if specifier.starts_with("./") || specifier.starts_with("../") || specifier == ".." {
+        let from_dir = importer.parent();
+        return from_dir
+            .map(|dir| normalize(&dir.join(specifier)))
+            .into_iter()
+            .collect();
+    }
+    let paths = std::cell::RefCell::new(Vec::new());
+    let keep = |path: &Path| {
+        paths.borrow_mut().push(path.to_path_buf());
+        None
+    };
+    index.against_aliases(specifier, importer, keep);
+    if !index.claims(specifier, importer) {
+        let from_root = specifier
+            .strip_prefix('/')
+            .or_else(|| project_root_specifier(specifier))
+            .or_else(|| {
+                (specifier.contains('/') && !specifier.starts_with('@')).then_some(specifier)
+            });
+        if let Some(rest) = from_root {
+            index.against_roots(rest, keep);
+        }
+    }
+    paths.into_inner()
 }
 
 /// Every pattern an `import.meta.glob` call sweeps, if the call is one.
@@ -2358,8 +2420,11 @@ impl Walk<'_, '_> {
             // `module.exports = { a, b: c, d() {} }` — one export per property.
             Expression::ObjectExpression(object) => {
                 for property in &object.properties {
+                    // A method `d() {}` declares nothing outside the object,
+                    // so it has no declaration to mark, and `...spread`
+                    // names nothing basta can see.
                     let ast::ObjectPropertyKind::ObjectProperty(property) = property else {
-                        continue; // `...spread` names nothing basta can see.
+                        continue;
                     };
                     let Some(exported) = property.key.static_name() else {
                         continue;
@@ -2546,6 +2611,10 @@ fn collect_imports(
             ImportImportName::Name(n) => ImportKind::Named(n.name.to_string()),
             ImportImportName::NamespaceObject => ImportKind::Namespace,
             ImportImportName::Default(_) => ImportKind::Default,
+            // `import source x from 'm'` binds the module's source, not an
+            // export. Code can still instantiate it (`import(x)`) and reach any
+            // export, so it counts like `import * as x`.
+            ImportImportName::Source(_) => ImportKind::Namespace,
         };
         imports.push(Import {
             module: input.module,
@@ -2569,7 +2638,9 @@ fn collect_imports(
                 | oxc_syntax::module_record::ExportImportName::AllButDefault => {
                     ImportKind::StarReExport
                 }
-                oxc_syntax::module_record::ExportImportName::Null => ImportKind::Namespace,
+                // `export { x }` of an `import source x from 'm'` binding.
+                oxc_syntax::module_record::ExportImportName::Null
+                | oxc_syntax::module_record::ExportImportName::Source(_) => ImportKind::Namespace,
             };
             imports.push(Import {
                 module: input.module,
@@ -2968,6 +3039,33 @@ mod tests {
         assert_eq!(find("./side").kind, ImportKind::SideEffect);
         assert!(find("./t").type_only);
         assert_eq!(find("./star").kind, ImportKind::StarReExport);
+    }
+
+    #[test]
+    fn a_source_phase_import_reaches_the_whole_module() {
+        let f = facts(
+            "import source wasm from './lib.wasm';\nimport source mod from './mod.js';\nexport { mod };\n",
+            "javascript",
+        );
+        let kinds: Vec<(&str, &ImportKind)> = f
+            .imports
+            .iter()
+            .map(|i| (i.specifier.as_str(), &i.kind))
+            .collect();
+        assert!(
+            kinds.contains(&("./lib.wasm", &ImportKind::Namespace)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&("./mod.js", &ImportKind::Namespace)),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds
+                .iter()
+                .any(|(_, kind)| matches!(kind, ImportKind::Named(_) | ImportKind::Default)),
+            "a source binding and its re-export name no export: {kinds:?}"
+        );
     }
 
     #[test]

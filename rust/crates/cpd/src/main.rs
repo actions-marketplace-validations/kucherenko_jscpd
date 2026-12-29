@@ -14,7 +14,7 @@ mod options;
 #[cfg(test)]
 mod testing;
 
-use cli::{Cli, ConfigSource, load_config, print_diagnostics};
+use cli::{Cli, load_config, print_diagnostics};
 use cpd_core::models::{CpdClone, KindFilter, Statistics};
 use cpd_finder::blame::BlameMap;
 use cpd_finder::orchestrate::{RunConfig, run};
@@ -86,6 +86,7 @@ struct MergedConfig {
     update_baseline: bool,
     fail_on_new_clones: Option<u64>,
     fail_on_empty: bool,
+    new_only: bool,
     baseline_from_ref: Option<String>,
     changed: bool,
     changed_only: bool,
@@ -101,6 +102,7 @@ struct MergedConfig {
     blind_identifiers: bool,
     ignore_literals: bool,
     ignore_annotations: bool,
+    no_prose: bool,
     formats_exts: std::collections::HashMap<String, Vec<String>>,
     formats_names: std::collections::HashMap<String, Vec<String>>,
     cross_formats: Vec<Vec<String>>,
@@ -152,6 +154,7 @@ impl MergedConfig {
             update_baseline: opts.update_baseline,
             fail_on_new_clones: opts.fail_on_new_clones,
             fail_on_empty: opts.fail_on_empty,
+            new_only: opts.new_only,
             baseline_from_ref: opts.baseline_from_ref.clone(),
             changed: opts.changed,
             changed_only: opts.changed_only,
@@ -167,6 +170,7 @@ impl MergedConfig {
             blind_identifiers: opts.blind_identifiers,
             ignore_literals: opts.ignore_literals,
             ignore_annotations: opts.ignore_annotations,
+            no_prose: opts.no_prose,
             formats_exts: opts.formats_exts.clone(),
             formats_names: opts.formats_names.clone(),
             cross_formats: opts.cross_formats.clone(),
@@ -304,23 +308,14 @@ fn run_cli(cli: &Cli) -> Result<(), Exit> {
 /// diagnostics, and every flag value that is ignored or corrected.
 fn load_options(cli: &Cli) -> Result<Options, Exit> {
     let config_result = load_config(cli.config.as_deref());
-    if let Some(
-        ConfigSource::Explicit(path)
-        | ConfigSource::AutoJscpdJson(path)
-        | ConfigSource::AutoDotConfig(path)
-        | ConfigSource::AutoPackageJson(path),
-    ) = &config_result.source
-    {
-        eprintln!("Using config from {}", path.display());
+    if let Some(source) = &config_result.source {
+        eprintln!("Using config from {}", source.path().display());
     }
     print_diagnostics(&config_result.diagnostics);
-    // For explicit --config, exit with error code 1 only on fatal diagnostics
-    // (IO errors and parse errors). Unknown fields and invalid values are warnings.
-    // A credential in the file stops any run, wherever the file came from.
-    if (matches!(config_result.source, Some(ConfigSource::Explicit(_)))
-        && config_result.diagnostics.iter().any(|d| d.is_fatal()))
-        || config_result.diagnostics.iter().any(|d| d.stops_any_run())
-    {
+    // Exit 1 when the config in use, or every config file found, cannot be
+    // read, and on a credential in it. Unknown fields and invalid values,
+    // and a broken file passed over for a good one, are warnings.
+    if config_result.stops_cli_run() {
         return Err(Exit(1));
     }
 
@@ -439,6 +434,17 @@ fn load_options(cli: &Cli) -> Result<Options, Exit> {
             "Warning: --semantic-rebuild-cache has no effect: the config file turns the cache off (\"cache\": false)"
         );
     }
+    // The walk skips a glob that fails to compile: the files --ignore was to
+    // leave out are scanned, and --pattern lets every file through.
+    let globs = opts.ignore.iter().map(|glob| ("--ignore", glob));
+    for (flag, glob) in globs.chain(opts.pattern.iter().map(|glob| ("--pattern", glob))) {
+        if let Err(e) = globset::Glob::new(glob) {
+            eprintln!(
+                "Warning: {flag}: invalid glob '{glob}' is skipped: {}",
+                e.kind()
+            );
+        }
+    }
     // The tokenizer skips an --ignore-pattern that fails to compile, so a
     // typo would otherwise disable the pattern with no feedback.
     for pattern in &opts.ignore_patterns {
@@ -454,6 +460,23 @@ fn load_options(cli: &Cli) -> Result<Options, Exit> {
     check_kinds(&opts, cli.mcp)?;
     if let Some(problem) = options::report_name_problem(&opts.report_name) {
         return Err(fatal(format!("--report-name: {problem}")));
+    }
+    if cli.output.is_none() && options::is_inside_git_dir(&opts.output_dir) {
+        return Err(fatal(format!(
+            "output: {:?} is inside a .git folder, and a config file cannot send reports there; use another folder",
+            opts.output_dir
+        )));
+    }
+    // --changed writes the baseline without --update-baseline.
+    if let Some(baseline) = &opts.baseline
+        && cli.baseline.is_none()
+        && (options::is_inside_git_dir(baseline)
+            // A link at the path itself is replaced where it stands.
+            || baseline.parent().is_some_and(options::is_inside_git_dir))
+    {
+        return Err(fatal(format!(
+            "baseline: {baseline:?} is inside a .git folder, and a config file cannot put it there; use another path"
+        )));
     }
     Ok(opts)
 }
@@ -548,6 +571,8 @@ fn validate_baseline_flags(opts: &Options) -> Result<(), Exit> {
         Some(
             "--fail-on-new-clones requires --baseline <file>, --baseline-from-ref <ref> or --changed",
         )
+    } else if opts.new_only && !has_file && !has_ref {
+        Some("--new-only requires --baseline <file>, --baseline-from-ref <ref> or --changed")
     } else {
         None
     };
@@ -612,6 +637,7 @@ fn run_config(opts: &Options, paths: &[PathBuf]) -> RunConfig {
         blind_identifiers: opts.blind_identifiers,
         ignore_literals: opts.ignore_literals,
         ignore_annotations: opts.ignore_annotations,
+        no_prose: opts.no_prose,
         formats_exts: opts.formats_exts.clone(),
         formats_names: opts.formats_names.clone(),
         pattern: opts.pattern.clone(),
@@ -926,6 +952,7 @@ fn detect_and_report(
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         sarif_error_tokens: opts.sarif_error_tokens,
         report_name: opts.report_name.clone(),
+        sarif_root: sarif_root(opts),
     };
     let plan = plan_reporters(opts);
     let ctx = ReportContext::new(&statistics, elapsed)
@@ -933,10 +960,20 @@ fn detect_and_report(
         .with_history(history.as_ref())
         .with_similar(&similar)
         .with_boundaries(boundary_report.as_ref());
-    let outcome = run_reporters(&plan, &reporter_opts, &clones, &ctx, &opts.output_dir);
+    // The totals, the threshold and the exit code stay those of every clone.
+    let new_clones: Vec<CpdClone>;
+    let listed = match opts.new_only {
+        true => {
+            new_clones = clones.iter().filter(|c| c.is_new).cloned().collect();
+            &new_clones
+        }
+        false => &clones,
+    };
+    let outcome = run_reporters(&plan, &reporter_opts, listed, &ctx, &opts.output_dir);
     if !plan.silent {
         print_time_and_tips(opts, elapsed);
     }
+    warn_skipped(opts, &run_result.skipped, &canonical_roots);
     exit_status(
         opts,
         &statistics,
@@ -947,9 +984,11 @@ fn detect_and_report(
 }
 
 /// Canonical scan roots, a file's being its directory, so fragment paths can
-/// be stripped of them (macOS /var → /private/var included).
+/// be stripped of them (macOS /var → /private/var included). Several roots
+/// give way to the folder that holds them all, so `dir-a/b.ts` and
+/// `dir-b/b.ts` don't both show as `b.ts` (#1324).
 fn canonical_roots(paths: &[PathBuf]) -> Vec<PathBuf> {
-    paths
+    let roots: Vec<PathBuf> = paths
         .iter()
         .map(|p| {
             let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
@@ -961,7 +1000,11 @@ fn canonical_roots(paths: &[PathBuf]) -> Vec<PathBuf> {
                 false => canonical,
             }
         })
-        .collect()
+        .collect();
+    match cpd_core::paths::common_ancestor(&roots) {
+        Some(common) => vec![common],
+        None => roots,
+    }
 }
 
 /// Make source ids scan-root-relative for display and SARIF, keeping the scan
@@ -1011,6 +1054,12 @@ fn apply_baseline(
         if let Some(update) = outcome.update {
             print_baseline_update(baseline_path, &update);
         }
+        if outcome.old_format && !opts.silent {
+            eprintln!(
+                "Baseline {} has the fingerprints of jscpd 5.4.3 and older, rewrite it with --update-baseline once, then edits of whitespace, comments and code next to a clone keep it known",
+                baseline_path.display()
+            );
+        }
     } else if let Some(base_ref) = &opts.baseline_from_ref {
         // Stateless variant: scan the base ref's tree with the same
         // configuration and compare against that ephemeral baseline.
@@ -1049,7 +1098,8 @@ fn apply_changed_baseline(
         changed.baseline(run_config, &key, own).map_err(fatal)?
     };
     let first = changed.touching(clones);
-    baseline::mark_new_first(clones, &fingerprints, &base, &first);
+    let matching = baseline::matching_fingerprints(clones, &base, &fingerprints);
+    baseline::mark_new_first(clones, &matching, &base, &first);
     baseline::apply_to_stats(clones, statistics);
     if opts.update_baseline {
         // The user's baseline: no commit in it, so it is kept as it is.
@@ -1057,7 +1107,7 @@ fn apply_changed_baseline(
         baseline::save(path, &rebuilt).map_err(fatal)?;
         print_baseline_update(
             changed::from_working_dir(path),
-            &baseline::diff(&base, &rebuilt),
+            &baseline::diff(&base, &baseline::build(&matching)),
         );
     }
     Ok(())
@@ -1087,6 +1137,7 @@ fn scan_options(opts: &Options) -> serde_json::Value {
         "update_baseline",
         "fail_on_new_clones",
         "fail_on_empty",
+        "new_only",
         "baseline_from_ref",
         "changed",
         "changed_only",
@@ -1094,6 +1145,7 @@ fn scan_options(opts: &Options) -> serde_json::Value {
         "workers",
         "no_colors",
         "absolute",
+        "git_root",
         "no_tips",
         "silent",
         "summary",
@@ -1120,10 +1172,20 @@ fn blame(opts: &Options, paths: &[PathBuf], clones: &mut [CpdClone]) -> BlameMap
     if !opts.blame {
         return BlameMap::new();
     }
-    let repo_root = paths
-        .first()
-        .and_then(|p| find_git_root(p))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let Some(first) = paths.first() else {
+        return BlameMap::new();
+    };
+    let repo_root = match find_vcs_root(first) {
+        Some((root, Vcs::Git)) => root,
+        Some((_, Vcs::Jj)) => {
+            eprintln!(
+                "Warning: --blame: {} is a jj workspace that is not colocated with git, the report gets no blame",
+                first.display()
+            );
+            return BlameMap::new();
+        }
+        None => PathBuf::from("."),
+    };
     cpd_finder::blame::enrich(clones, &repo_root)
 }
 
@@ -1192,7 +1254,7 @@ fn working_tree_point(
     opts: &Options,
     health: Option<&history::HealthScan>,
     dead_code: Option<&cpd_core::deadcode::Report>,
-    sources: &[cpd_core::models::SourceFile],
+    sources: &[cpd_core::models::SourceStats],
     clones: &[CpdClone],
     statistics: &Statistics,
     canonical_roots: &[PathBuf],
@@ -1329,6 +1391,65 @@ fn print_time_and_tips(opts: &Options, elapsed: std::time::Duration) {
     );
 }
 
+/// Names the files the scan left out for `--max-size` and `--max-lines`,
+/// on stderr: nothing in the reports says they were not scanned (#1351).
+fn warn_skipped(
+    opts: &Options,
+    skipped: &cpd_finder::orchestrate::Skipped,
+    canonical_roots: &[PathBuf],
+) {
+    let limit = |bytes: u64| match bytes {
+        b if b >= 1 << 20 && b % (1 << 20) == 0 => format!("{}mb", b >> 20),
+        b if b >= 1 << 10 && b % (1 << 10) == 0 => format!("{}kb", b >> 10),
+        b => format!("{b} bytes"),
+    };
+    let warnings = [
+        (
+            &skipped.too_big,
+            format!(
+                "larger than --max-size {}",
+                limit(opts.max_size.unwrap_or_default())
+            ),
+        ),
+        (
+            &skipped.too_long,
+            format!(
+                "with more than --max-lines {} lines",
+                opts.max_lines.unwrap_or_default()
+            ),
+        ),
+    ];
+    for (ids, why) in warnings {
+        if !ids.is_empty() {
+            let names: Vec<String> = ids
+                .iter()
+                .map(|id| display_source_path(id, opts.absolute, canonical_roots))
+                .collect();
+            eprintln!("{}", skipped_warning(&names, &why));
+        }
+    }
+}
+
+/// One warning line for the files `names` skipped for `why`: the first few
+/// names, and how many more.
+fn skipped_warning(names: &[String], why: &str) -> String {
+    const SHOWN: usize = 5;
+    let count = match names.len() {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
+    };
+    let mut listed = names
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        listed.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    format!("Warning: jscpd skipped {count} {why}: {listed}")
+}
+
 /// How a completed run exits, after its reports were written.
 fn exit_status(
     opts: &Options,
@@ -1462,13 +1583,53 @@ fn relativize_to_scan_root(
     fragment.source_id = strip_dot_prefix(&fragment.source_id);
 }
 
-/// Walk up from path to find the nearest `.git` directory.
+/// The folder SARIF and CodeClimate file paths start from when a scan path
+/// lies inside it (#1353): the working directory, or with --git-root the root of the
+/// repository that holds it, so a run inside a package of a monorepo writes
+/// `packages/app/src/a.ts` where GitHub code scanning and GitLab look for it.
+/// None when a scan path is above that folder or all are outside it.
+fn sarif_root(opts: &Options) -> Option<PathBuf> {
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .ok()?;
+    let base = match find_vcs_root(&cwd).filter(|_| opts.git_root) {
+        Some((root, _)) => root,
+        None if !opts.git_root => cwd,
+        None => {
+            if opts
+                .reporters
+                .iter()
+                .any(|r| matches!(r.as_str(), "sarif" | "codeclimate" | "gitlab"))
+            {
+                eprintln!(
+                    "Warning: --git-root: {} is not in a git repository, report paths start there",
+                    cwd.display()
+                );
+            }
+            cwd
+        }
+    };
+    cpd_core::paths::report_base(base, &opts.paths)
+}
+
+/// What the nearest version control folder above a path belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Vcs {
+    /// A `.git` directory or file: a git checkout, a jj workspace colocated
+    /// with git among them.
+    Git,
+    /// A `.jj` directory without `.git`: a jj workspace that is not
+    /// colocated, its git store inside `.jj` and of no use to `git`.
+    Jj,
+}
+
+/// Walk up from path to find the nearest folder with `.git` or `.jj`.
 ///
 /// Canonicalizes `start` first: walking up a relative path terminates at the
 /// empty path (e.g. parent of `pkg` is `""`), which both mis-reports a repo
 /// rooted at the CWD as `""` and breaks the callers that canonicalize the
 /// returned root.
-pub(crate) fn find_git_root(start: &std::path::Path) -> Option<std::path::PathBuf> {
+pub(crate) fn find_vcs_root(start: &std::path::Path) -> Option<(std::path::PathBuf, Vcs)> {
     let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     let mut current = if start.is_file() {
         start.parent()?.to_path_buf()
@@ -1478,7 +1639,10 @@ pub(crate) fn find_git_root(start: &std::path::Path) -> Option<std::path::PathBu
 
     loop {
         if current.join(".git").exists() {
-            return Some(current);
+            return Some((current, Vcs::Git));
+        }
+        if current.join(".jj").exists() {
+            return Some((current, Vcs::Jj));
         }
         current = current.parent()?.to_path_buf();
     }

@@ -3,6 +3,9 @@
 use cpd_core::models::{CloneKind, CpdClone, Fragment, SimilarityMethod, StatRow, Statistics};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Write};
+use std::path::Path;
 
 /// ANSI terminal styling that respects `--no-colors`.
 pub struct Style {
@@ -264,6 +267,40 @@ fn print_row(cells: &[String; 7], widths: &[usize], header: bool, style: &Style,
 // paths identically; re-exported here to keep the reporter-facing API stable.
 pub use cpd_core::paths::{clean_source_id, resolve_fragment_path};
 
+/// The folder a fragment's file path starts from and the path itself, for the
+/// reports a code host reads: `base` and the path from it when the file lies
+/// inside `base`; the scan path and the file's path otherwise.
+pub fn path_from_base(base: Option<&Path>, frag: &Fragment) -> (Option<String>, String) {
+    let file = clean_source_id(&frag.source_id).to_string();
+    let Some(root) = &frag.source_root else {
+        return (None, file);
+    };
+    match join_from_base(base, Path::new(root), &file) {
+        Some(path) => (base.map(|b| b.to_string_lossy().into_owned()), path),
+        // From the root itself: only the separators change.
+        None => {
+            let path = join_from_base(Some(Path::new(root)), Path::new(root), &file);
+            (Some(root.clone()), path.unwrap_or(file))
+        }
+    }
+}
+
+/// `file` of the folder `root` as a path from `base`, with `/` separators;
+/// none when the file is outside `base`. The root itself may be above `base`:
+/// that of a scan of `.` and `../b` is the parent of the working directory.
+pub fn join_from_base(base: Option<&Path>, root: &Path, file: &str) -> Option<String> {
+    let path = root.join(file);
+    // Windows file paths come with backslashes, elsewhere a backslash
+    // is part of the name: components() splits only at separators.
+    let parts: Vec<_> = path
+        .strip_prefix(base?)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    Some(parts.join("/"))
+}
+
 /// Read the text lines from `content` between `[start_line, end_line]` (1-indexed, inclusive).
 pub fn extract_lines(content: &str, start_line: u32, end_line: u32) -> String {
     content
@@ -274,28 +311,117 @@ pub fn extract_lines(content: &str, start_line: u32, end_line: u32) -> String {
         .join("\n")
 }
 
+/// A file's text and where its lines start, so that a fragment is found
+/// without walking the lines before it.
+#[derive(Clone)]
+pub struct SourceText {
+    pub(crate) text: String,
+    /// Line `n` starts at `line_starts[n - 1]`.
+    pub(crate) line_starts: Vec<usize>,
+}
+
+impl SourceText {
+    pub fn new(text: String) -> Self {
+        let line_starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+            .collect();
+        Self { text, line_starts }
+    }
+
+    /// Lines `start..=end`, as [`extract_lines`] reads them from the whole
+    /// text.
+    pub fn lines(&self, start: u32, end: u32) -> String {
+        let from = self
+            .line_starts
+            .get(start.saturating_sub(1) as usize)
+            .map_or(self.text.len(), |&at| at);
+        let count = end.saturating_sub(start.saturating_sub(1));
+        extract_lines(&self.text[from..], 1, count)
+    }
+}
+
 /// Load file contents once per resolved path. Returns the cached entry when available.
 pub fn read_file_cached<'a>(
-    cache: &'a mut HashMap<String, String>,
+    cache: &'a mut HashMap<String, SourceText>,
     fragment: &Fragment,
-) -> &'a str {
-    let resolved = resolve_fragment_path(fragment);
+) -> &'a SourceText {
     cache
-        .entry(resolved.clone())
-        .or_insert_with(|| std::fs::read_to_string(&resolved).unwrap_or_default())
-        .as_str()
+        .entry(resolve_fragment_path(fragment))
+        .or_insert_with_key(|path| {
+            SourceText::new(std::fs::read_to_string(path).unwrap_or_default())
+        })
 }
 
 /// Read the source text for a fragment from disk, if available.
-pub fn fragment_text(cache: &mut HashMap<String, String>, fragment: &Fragment) -> String {
-    let content = read_file_cached(cache, fragment).to_string();
-    extract_lines(&content, fragment.start.line, fragment.end.line)
+pub fn fragment_text(cache: &mut HashMap<String, SourceText>, fragment: &Fragment) -> String {
+    read_file_cached(cache, fragment).lines(fragment.start.line, fragment.end.line)
+}
+
+/// Byte offset where 1-indexed `line` begins in `content`, matching
+/// `cpd_tokenizer::line_index::LineIndex`.
+fn line_start_byte(content: &str, line: u32) -> Option<usize> {
+    if line == 0 {
+        return None;
+    }
+    if line == 1 {
+        return Some(0);
+    }
+    let target = (line - 1) as usize;
+    let mut seen = 0usize;
+    for (idx, &b) in content.as_bytes().iter().enumerate() {
+        if b == b'\n' {
+            seen += 1;
+            if seen == target {
+                return Some(idx + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Byte span `(start_byte, end_byte)` of `fragment` inside `content`.
+///
+/// Uses `start`/`end` byte offsets (verified against `(line, column)`) when
+/// available so tokens on the first or last line outside the clone are
+/// excluded. Falls back to `(line, column)` offsets when columns are present,
+/// and to whole lines for synthetic line-only fragments.
+pub fn fragment_byte_span(content: &str, fragment: &Fragment) -> Option<(usize, usize)> {
+    if content.is_empty() {
+        return None;
+    }
+    if let (Some(s_line), Some(e_line)) = (
+        line_start_byte(content, fragment.start.line),
+        line_start_byte(content, fragment.end.line),
+    ) {
+        let s_expected = s_line.saturating_add(fragment.start.column as usize);
+        let e_expected = e_line.saturating_add(fragment.end.column as usize);
+        let s_off = fragment.start.offset as usize;
+        let e_off = fragment.end.offset as usize;
+        let offsets_match = s_off == s_expected && e_off == e_expected;
+        let has_columns = fragment.start.column > 0 || fragment.end.column > 0;
+        if (offsets_match || has_columns)
+            && s_expected < e_expected
+            && e_expected <= content.len()
+            && content.is_char_boundary(s_expected)
+            && content.is_char_boundary(e_expected)
+        {
+            return Some((s_expected, e_expected));
+        }
+
+        // Line-only fallback: cover [start.line ..= end.line] inclusive.
+        let end_line_end =
+            line_start_byte(content, fragment.end.line.saturating_add(1)).unwrap_or(content.len());
+        if s_line < end_line_end {
+            return Some((s_line, end_line_end));
+        }
+    }
+    None
 }
 
 /// The texts a clone is known by, in SARIF and in a baseline: its two
 /// snippets. None when neither snippet can be read from disk.
 pub fn identity_texts(
-    cache: &mut HashMap<String, String>,
+    cache: &mut HashMap<String, SourceText>,
     clone: &CpdClone,
 ) -> Option<(String, String)> {
     let snippet_a = fragment_text(cache, &clone.fragment_a);
@@ -306,11 +432,155 @@ pub fn identity_texts(
     Some((snippet_a, snippet_b))
 }
 
+fn is_embedded_fragment(fragment: &Fragment, format: &str) -> bool {
+    fragment
+        .source_id
+        .strip_suffix(format)
+        .and_then(|rest| rest.strip_suffix(':'))
+        .is_some_and(|path| !path.is_empty())
+}
+
+fn host_format_for_path(path: &str) -> Option<&'static str> {
+    let p = std::path::Path::new(path);
+    if let Some(name) = p.file_name().and_then(|n| n.to_str())
+        && let Some(fmt) = cpd_tokenizer::formats::get_format_by_file_name(name)
+    {
+        return Some(fmt);
+    }
+    let ext = p.extension().and_then(|e| e.to_str())?;
+    cpd_tokenizer::formats::get_format_by_extension(ext)
+}
+
+fn tokenize_file_for_identity(
+    resolved_path: &str,
+    content: &str,
+    format: &str,
+    embedded: bool,
+) -> Vec<cpd_core::models::DetectionToken> {
+    let options =
+        cpd_tokenizer::tokenizer::TokenizeOptions::new(cpd_tokenizer::tokenizer::Mode::Weak);
+    let mut tokens = if embedded && let Some(host_fmt) = host_format_for_path(resolved_path) {
+        cpd_tokenizer::tokenizer::tokenize_to_detection_maps(host_fmt, content, &options)
+            .into_iter()
+            .find(|m| m.format == format)
+            .map(|m| m.tokens)
+            .unwrap_or_default()
+    } else {
+        cpd_tokenizer::tokenizer::tokenize_to_detection(format, content, &options)
+    };
+    if tokens.windows(2).any(|w| w[0].range[0] > w[1].range[0]) {
+        tokens.sort_by_key(|t| (t.range[0], t.range[1]));
+    }
+    tokens
+}
+
+fn slice_token_hashes(
+    tokens: &[cpd_core::models::DetectionToken],
+    start_byte: usize,
+    end_byte: usize,
+) -> Vec<u64> {
+    let lo = tokens.partition_point(|t| t.range[0] < start_byte);
+    tokens[lo..]
+        .iter()
+        .take_while(|t| t.range[0] < end_byte)
+        .filter(|t| t.range[1] <= end_byte)
+        .map(|t| t.raw_hash)
+        .collect()
+}
+
+type TokenKey = (String, String, bool);
+
+/// The files of a set of clones and their tokens without whitespace and
+/// comments, for the fingerprints of a baseline. Each file is read and
+/// tokenized once, in parallel on the pool detection runs on: its 64 MiB
+/// stack holds the deeply nested files detection holds.
+pub(crate) struct FingerprintCache {
+    files: HashMap<String, String>,
+    tokens: HashMap<TokenKey, Vec<cpd_core::models::DetectionToken>>,
+}
+
+impl FingerprintCache {
+    pub(crate) fn new(clones: &[CpdClone]) -> Self {
+        use rayon::prelude::*;
+        let mut keys: Vec<TokenKey> = clones
+            .iter()
+            .flat_map(|clone| {
+                [&clone.fragment_a, &clone.fragment_b].map(|fragment| {
+                    (
+                        resolve_fragment_path(fragment),
+                        clone.format.clone(),
+                        is_embedded_fragment(fragment, &clone.format),
+                    )
+                })
+            })
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let pool = cpd_finder::orchestrate::build_thread_pool(None);
+        let loaded: Vec<_> = pool.install(|| {
+            keys.into_par_iter()
+                .map(|key| {
+                    let content = std::fs::read_to_string(&key.0).unwrap_or_default();
+                    let tokens = tokenize_file_for_identity(&key.0, &content, &key.1, key.2);
+                    (key, content, tokens)
+                })
+                .collect()
+        });
+        let mut cache = Self {
+            files: HashMap::new(),
+            tokens: HashMap::new(),
+        };
+        for (key, content, tokens) in loaded {
+            cache.files.insert(key.0.clone(), content);
+            cache.tokens.insert(key, tokens);
+        }
+        cache
+    }
+
+    pub(crate) fn clone_pair_hash(&self, clone: &CpdClone) -> Option<String> {
+        let (hashes_a, text_a) = self.fragment_identity(&clone.fragment_a, &clone.format);
+        let (hashes_b, text_b) = self.fragment_identity(&clone.fragment_b, &clone.format);
+        if text_a.is_empty() && text_b.is_empty() {
+            return None;
+        }
+        let digest = if !hashes_a.is_empty() || !hashes_b.is_empty() {
+            cpd_core::hash::token_pair_hash(&hashes_a, &hashes_b)
+        } else {
+            cpd_core::hash::snippet_pair_hash(text_a, text_b)
+        };
+        Some(format!("{:016x}", digest))
+    }
+
+    fn fragment_identity(&self, fragment: &Fragment, format: &str) -> (Vec<u64>, &str) {
+        let resolved = resolve_fragment_path(fragment);
+        let Some(content) = self.files.get(&resolved) else {
+            return (Vec::new(), "");
+        };
+        let Some((start, end)) = fragment_byte_span(content, fragment) else {
+            return (Vec::new(), "");
+        };
+        let key = (
+            resolved,
+            format.to_string(),
+            is_embedded_fragment(fragment, format),
+        );
+        let hashes = self
+            .tokens
+            .get(&key)
+            .map(|tokens| slice_token_hashes(tokens, start, end))
+            .unwrap_or_default();
+        (hashes, &content[start..end])
+    }
+}
+
 /// Content hash identifying a clone pair: the 16-hex-char `snippet_pair_hash`
 /// of the texts it is known by ([`identity_texts`]), insensitive to fragment
 /// order. This is the same identity used by SARIF `partialFingerprints` and
 /// the baseline file. None when neither snippet can be read from disk.
-pub fn clone_pair_hash(cache: &mut HashMap<String, String>, clone: &CpdClone) -> Option<String> {
+pub fn clone_pair_hash(
+    cache: &mut HashMap<String, SourceText>,
+    clone: &CpdClone,
+) -> Option<String> {
     let (a, b) = identity_texts(cache, clone)?;
     Some(format!(
         "{:016x}",
@@ -518,11 +788,150 @@ pub fn write_report_file<C: AsRef<[u8]>>(
     style: &Style,
     label: &str,
 ) -> Result<std::path::PathBuf, std::io::Error> {
+    write_report_file_with(output_dir, filename, style, label, |out| {
+        out.write_all(content.as_ref())
+    })
+}
+
+/// [`write_report_file`] for a report too large to hold in memory: `write`
+/// writes the content piece by piece.
+pub fn write_report_file_with(
+    output_dir: &std::path::Path,
+    filename: &str,
+    style: &Style,
+    label: &str,
+    write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+) -> Result<std::path::PathBuf, std::io::Error> {
     std::fs::create_dir_all(output_dir)?;
     let path = output_dir.join(filename);
-    std::fs::write(&path, content)?;
+    replace_file(&path, write)?;
     print_saved_report(style, label, &path);
     Ok(path)
+}
+
+/// Write the file at `path` through a temporary file renamed into place. A
+/// scanned repository can commit a link where jscpd writes, so a link at
+/// `path` is replaced, never followed: its target may be a file git or a
+/// shell runs. A run stopped halfway leaves the old file whole.
+pub fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let old = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|old| old.permissions());
+    let (temporary, file) = temporary_beside(path, old.as_ref())?;
+    let replaces_file = old.is_some();
+    let mut out = BufWriter::new(file);
+    let written = write(&mut out)
+        // Dropping the writer would hide the error of the last write.
+        .and_then(|()| out.flush())
+        .and_then(|()| match old {
+            Some(old) => std::fs::set_permissions(&temporary, old),
+            None => Ok(()),
+        });
+    // Windows does not rename a file that is still open.
+    drop(out);
+    written
+        .and_then(|()| move_into_place(&temporary, path, replaces_file))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
+}
+
+#[cfg(not(windows))]
+fn move_into_place(temporary: &Path, path: &Path, _replaces_file: bool) -> std::io::Result<()> {
+    std::fs::rename(temporary, path)
+}
+
+/// A renamed file has the access rules of its folder on Windows, which could
+/// open up a report kept private. `ReplaceFileW` gives it those of the file
+/// it replaces.
+#[cfg(windows)]
+fn move_into_place(temporary: &Path, path: &Path, replaces_file: bool) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReplaceFileW(
+            replaced: *const u16,
+            replacement: *const u16,
+            backup: *const u16,
+            flags: u32,
+            exclude: *mut c_void,
+            reserved: *mut c_void,
+        ) -> i32;
+    }
+
+    if !replaces_file {
+        return std::fs::rename(temporary, path);
+    }
+    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
+    // The full form of a path has no limit of 260 characters. Only the folder
+    // is resolved: a link put at `path` by now must not lead to its target.
+    let folder = match path.parent() {
+        Some(folder) if folder != Path::new("") => folder.canonicalize()?,
+        _ => Path::new(".").canonicalize()?,
+    };
+    let full = |file: &Path| wide(&folder.join(file.file_name().unwrap_or_default()));
+    let (replaced, replacement) = (full(path), full(temporary));
+    let null = std::ptr::null_mut();
+    // SAFETY: both names end in a zero and outlive the call, and the other
+    // pointers may be null.
+    let done = unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            std::ptr::null(),
+            0,
+            null,
+            null,
+        )
+    };
+    if done != 0 {
+        return Ok(());
+    }
+    let failed = std::io::Error::last_os_error();
+    // A replacement that stops halfway can have removed the old file, and the
+    // temporary one is then the only copy.
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => std::fs::rename(temporary, path),
+        _ => Err(failed),
+    }
+}
+
+/// A new file in the folder of `path`. `create_new` refuses a name that is
+/// taken, by a link too, so a link committed under a guessed name is passed
+/// over. The file starts with no more access than `old`, the permissions of
+/// the file it replaces: a private report stays private while it is written.
+fn temporary_beside(
+    path: &Path,
+    old: Option<&std::fs::Permissions>,
+) -> std::io::Result<(std::path::PathBuf, File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(old) = old {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(old.mode() & 0o777);
+    }
+    // Nobody else can open the file before it has the rules of the old one.
+    #[cfg(windows)]
+    if old.is_some() {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let mut attempt = 0u32;
+    loop {
+        let name = format!(".jscpd-{}-{attempt}.tmp", std::process::id());
+        let temporary = path.with_file_name(name);
+        match options.open(&temporary) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 1000 => attempt += 1,
+            opened => return opened.map(|file| (temporary, file)),
+        }
+    }
 }
 
 /// Print the opt-in blocks that follow a console-style report: the
@@ -538,6 +947,26 @@ pub fn print_appendices(ctx: &crate::context::ReportContext, style: &Style) {
     if let Some(history) = ctx.history {
         crate::history_render::print_history(history, style);
     }
+}
+
+/// A path as SARIF's `artifactLocation.uri`: the bytes a URI cannot carry as
+/// they are (RFC 3986), `#`, `?` and `%` among them, are percent-encoded. So
+/// is `:`, since what comes before it in `c:d.ts` reads as a scheme.
+pub(crate) fn uri_path(path: &str) -> String {
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
+    let mut uri = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=@/".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
 }
 
 #[cfg(test)]
@@ -783,8 +1212,210 @@ pub mod fixtures {
 }
 
 #[cfg(test)]
+mod path_tests {
+    use super::*;
+    use cpd_core::models::Location;
+
+    fn path_in_src(source_id: &str) -> String {
+        let at = Location::new(1, 0, 0);
+        let mut frag = Fragment::new(source_id, at.clone(), at, [0, 0]);
+        frag.source_root = Some("/repo/src".to_string());
+        path_from_base(Some(Path::new("/repo")), &frag).1
+    }
+
+    #[test]
+    fn path_from_base_joins_with_slashes_only() {
+        // join() puts a backslash here on Windows.
+        let file = Path::new("sub").join("a.ts");
+        assert_eq!(path_in_src(&file.to_string_lossy()), "src/sub/a.ts");
+    }
+
+    #[test]
+    fn path_from_base_outside_the_base_has_slashes_only() {
+        let at = cpd_core::models::Location {
+            line: 1,
+            column: 0,
+            offset: 0,
+        };
+        let file = Path::new("sub").join("a.ts");
+        let mut frag = Fragment::new(&*file.to_string_lossy(), at.clone(), at, [0, 0]);
+        frag.source_root = Some("/repo/src".to_string());
+        let (root, path) = path_from_base(None, &frag);
+        assert_eq!(
+            (root.as_deref(), path.as_str()),
+            (Some("/repo/src"), "sub/a.ts")
+        );
+    }
+
+    #[test]
+    fn join_from_base_takes_a_root_above_the_base() {
+        let from = |file| join_from_base(Some(Path::new("/repo/a")), Path::new("/repo"), file);
+        assert_eq!(from("a/src/x.ts").as_deref(), Some("src/x.ts"));
+        assert_eq!(from("b/src/x.ts"), None);
+        assert_eq!(from("ab/x.ts"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn path_from_base_keeps_a_backslash_in_a_file_name() {
+        assert_eq!(path_in_src(r"sub/a\b.ts"), r"src/sub/a\b.ts");
+    }
+}
+
+#[cfg(test)]
+mod replace_file_tests {
+    use super::replace_file;
+    use std::io::Write;
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file_and_leaves_no_temporary_one() {
+        let dir = super::fixtures::tmp_dir("replace-failed");
+        let path = dir.join("report.csv");
+        std::fs::write(&path, "old").unwrap();
+        let failed = replace_file(&path, |out| {
+            out.write_all(b"half")?;
+            Err(std::io::Error::other("stopped"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_at_the_path_and_at_the_temporary_name_are_not_followed() {
+        let dir = super::fixtures::tmp_dir("replace-link");
+        let target = dir.join("target");
+        std::fs::write(&target, "mine").unwrap();
+        let path = dir.join("report.csv");
+        let guessed = dir.join(format!(".jscpd-{}-0.tmp", std::process::id()));
+        for link in [&path, &guessed] {
+            std::os::unix::fs::symlink(&target, link).unwrap();
+        }
+        replace_file(&path, |out| out.write_all(b"report")).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "report");
+        assert!(!std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_is_private_while_it_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::fixtures::tmp_dir("replace-private");
+        let path = dir.join("report.csv");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mode =
+            |file: &std::path::Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        replace_file(&path, |out| {
+            for entry in std::fs::read_dir(&dir)? {
+                assert_eq!(mode(&entry?.path()), 0o600);
+            }
+            out.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_file_at_a_long_path_is_replaced() {
+        let dir = super::fixtures::tmp_dir("replace-long").join("long-folder-name/".repeat(20));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.csv");
+        for content in ["first", "second"] {
+            replace_file(&path, |out| out.write_all(content.as_bytes())).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn a_file_that_goes_away_during_the_write_is_written_again() {
+        let dir = super::fixtures::tmp_dir("replace-gone");
+        let path = dir.join("report.csv");
+        std::fs::write(&path, "old").unwrap();
+        replace_file(&path, |out| {
+            std::fs::remove_file(&path)?;
+            out.write_all(b"new")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_link_put_there_during_the_write_is_not_followed() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+        let dir = super::fixtures::tmp_dir("replace-swapped");
+        let (path, target) = (dir.join("report.csv"), dir.join("target"));
+        std::fs::write(&path, "old").unwrap();
+        std::fs::write(&target, "mine").unwrap();
+        // Windows can refuse to replace the link, but not write through it.
+        let _ = replace_file(&path, |out| {
+            std::fs::remove_file(&path)?;
+            symlink(&target, &path)?;
+            out.write_all(b"new")
+        });
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_replaced_file_keeps_its_access_rules() {
+        let dir = super::fixtures::tmp_dir("replace-acl");
+        let path = dir.join("report.csv");
+        std::fs::write(&path, "a longer old report").unwrap();
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls")
+                .arg(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let inherited = icacls(&[]);
+        // Everyone, by the id that is the same in every language.
+        icacls(&["/grant", "*S-1-1-0:R"]);
+        let private = icacls(&[]);
+        assert_ne!(private, inherited);
+        replace_file(&path, |out| out.write_all(b"new")).unwrap();
+        assert_eq!(icacls(&[]), private);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+}
+
+#[cfg(test)]
 mod label_tests {
     use super::*;
+
+    #[test]
+    fn source_text_reads_the_lines_extract_lines_does() {
+        for text in [
+            "",
+            "\n",
+            "a",
+            "a\n",
+            "a\r\nb\rc\n\n\u{e9}\nlast",
+            "a\n\nb\n",
+        ] {
+            let source = SourceText::new(text.to_string());
+            for start in 0..8 {
+                for end in 0..8 {
+                    assert_eq!(
+                        source.lines(start, end),
+                        extract_lines(text, start, end),
+                        "lines {start}..={end} of {text:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn clone_label_shows_kind_method_and_score() {

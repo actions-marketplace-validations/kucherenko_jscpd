@@ -1,7 +1,8 @@
 // options.rs — normalized runtime configuration for cpd, merged from CLI and config file
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::IsTerminal;
+use std::path::{Component, Path, PathBuf};
 
 use super::cli::{DeadCodeSetting, IdentifierMatching};
 use cpd_core::summary::SummaryMetric;
@@ -62,6 +63,8 @@ pub struct Options {
     pub update_baseline: bool,
     pub fail_on_new_clones: Option<u64>,
     pub fail_on_empty: bool,
+    /// `--new-only`: the reports list the new clones only.
+    pub new_only: bool,
     pub baseline_from_ref: Option<String>,
     /// `--changed`, also on when `--changed-only` is.
     pub changed: bool,
@@ -73,6 +76,8 @@ pub struct Options {
     pub workers: Option<usize>,
     pub no_colors: bool,
     pub absolute: bool,
+    /// SARIF and CodeClimate paths start at the repository root, not the working directory.
+    pub git_root: bool,
     pub ignore_case: bool,
     pub ignore_identifiers: bool,
     /// With `ignore_identifiers`, any name matches any other
@@ -80,6 +85,9 @@ pub struct Options {
     pub blind_identifiers: bool,
     pub ignore_literals: bool,
     pub ignore_annotations: bool,
+    /// Leave the prose of Markdown files out (`--no-prose`, or
+    /// `markdownProse: false` in the config file).
+    pub no_prose: bool,
     pub formats_exts: HashMap<String, Vec<String>>,
     pub formats_names: HashMap<String, Vec<String>>,
     pub cross_formats: Vec<Vec<String>>,
@@ -278,7 +286,7 @@ impl Options {
             ignore: if cli.ignore.is_empty() {
                 config.ignore.clone().unwrap_or_default()
             } else {
-                cli.ignore.clone()
+                super::cli::split_globs(&cli.ignore)
             },
             ignore_patterns: if cli.ignore_pattern.is_empty() {
                 config.ignore_pattern.clone().unwrap_or_default()
@@ -316,6 +324,7 @@ impl Options {
             update_baseline: cli.update_baseline,
             fail_on_new_clones: cli.fail_on_new_clones.or(config.fail_on_new_clones),
             fail_on_empty: cli.fail_on_empty || config.fail_on_empty.unwrap_or(false),
+            new_only: cli.new_only || config.new_only.unwrap_or(false),
             baseline_from_ref: cli
                 .baseline_from_ref
                 .clone()
@@ -328,15 +337,23 @@ impl Options {
             no_gitignore: cli.no_gitignore || config.no_gitignore.unwrap_or(false),
             follow_symlinks: cli.follow_symlinks || config.follow_symlinks.unwrap_or(false),
             max_size,
-            workers: cli.workers,
-            no_colors: cli.no_colors || config.no_colors.unwrap_or(false),
+            workers: cli.workers.filter(|&n| n > 0),
+            no_colors: cli.no_colors
+                || config.no_colors.unwrap_or(false)
+                || env_disables_colors(
+                    std::env::var("NO_COLOR").ok().as_deref(),
+                    std::env::var("FORCE_COLOR").ok().as_deref(),
+                    std::io::stdout().is_terminal(),
+                ),
             absolute: cli.absolute || config.absolute.unwrap_or(false),
+            git_root: cli.git_root || config.git_root.unwrap_or(false),
             ignore_case: cli.ignore_case || config.ignore_case.unwrap_or(false),
             ignore_identifiers: identifiers != IdentifierMatching::Off,
             blind_identifiers: identifiers == IdentifierMatching::Blind,
             ignore_literals: cli.ignore_literals || config.ignore_literals.unwrap_or(false),
             ignore_annotations: cli.ignore_annotations
                 || config.ignore_annotations.unwrap_or(false),
+            no_prose: cli.no_prose || config.markdown_prose == Some(false),
             formats_exts,
             formats_names,
             cross_formats,
@@ -449,6 +466,21 @@ fn semantic_download(cli: &super::cli::Cli) -> DownloadRequest {
     }
 }
 
+/// Whether the environment turns the console colors off, as in 4.x.
+/// `FORCE_COLOR` decides when it is set: `0` or `false` turns them off, any
+/// other value on, as in Node. Without it the colors are off when `NO_COLOR`
+/// is set and not empty, or when stdout is not a terminal.
+pub(crate) fn env_disables_colors(
+    no_color: Option<&str>,
+    force_color: Option<&str>,
+    stdout_is_terminal: bool,
+) -> bool {
+    match force_color {
+        Some(force) => matches!(force, "0" | "false"),
+        None => no_color.is_some_and(|v| !v.is_empty()) || !stdout_is_terminal,
+    }
+}
+
 /// `--semantic` and its tuning flags laid over the config file's `semantic`
 /// section, with `model` (from the command line) over the section's model.
 /// Whether the mode is on is decided by the caller.
@@ -537,6 +569,149 @@ pub fn report_name_problem(name: &str) -> Option<String> {
     None
 }
 
+/// Whether a path lies in a git folder, by its own text or through a link.
+/// git runs what files in there say, so a config file, which comes with the
+/// scanned repository, may not send reports to it.
+pub fn is_inside_git_dir(path: &Path) -> bool {
+    std::env::current_dir().is_ok_and(|working_dir| leads_into_git_dir(path, &working_dir))
+}
+
+fn leads_into_git_dir(path: &Path, working_dir: &Path) -> bool {
+    let names_git = |path: &Path| {
+        path.components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+    };
+    if names_git(path) {
+        return true;
+    }
+    // Links that go round in a circle lead nowhere, and nothing is written.
+    let links = &mut 40;
+    let Some(working_dir) = follow(PathBuf::new(), working_dir, links) else {
+        return false;
+    };
+    let Some(real) = follow(working_dir.clone(), path, links) else {
+        return false;
+    };
+    if names_git(&real) {
+        return true;
+    }
+    // A worktree, a submodule and a bare repository keep the git folder under
+    // another name, so it is known by its content. The search ends at the
+    // root of a checkout, which can lie inside a bare repository, and at the
+    // working directory, which the user chose.
+    for parent in real.ancestors() {
+        if parent == working_dir {
+            return false;
+        }
+        if is_git_dir(parent) {
+            return true;
+        }
+        if parent.join(".git").symlink_metadata().is_ok() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Where `path` leads from the folder `real` once its missing folders are
+/// made, step by step as the system walks it: a `..` leaves the target of a
+/// link, not the link. A broken link is followed too, since a folder made on
+/// the way can mend it. `None` after too many of those.
+fn follow(mut real: PathBuf, path: &Path, links: &mut u32) -> Option<PathBuf> {
+    for part in path.components() {
+        if part == Component::ParentDir {
+            real.pop();
+            continue;
+        }
+        real.push(part);
+        if let Ok(target) = real.canonicalize() {
+            real = target;
+        } else if let Ok(target) = real.read_link() {
+            *links = links.checked_sub(1)?;
+            real.pop();
+            real = follow(real, &target, links)?;
+        }
+    }
+    Some(real)
+}
+
+/// The test git itself uses, with the `commondir` file of a worktree.
+fn is_git_dir(dir: &Path) -> bool {
+    dir.join("HEAD").symlink_metadata().is_ok()
+        && (dir.join("commondir").is_file()
+            || dir.join("objects").is_dir() && dir.join("refs").is_dir())
+}
+
+#[cfg(test)]
+mod git_dir_tests {
+    use super::{is_inside_git_dir, leads_into_git_dir};
+    use std::path::Path;
+
+    #[test]
+    fn a_git_folder_is_found_by_name_and_through_a_link() {
+        for dir in [".git", ".git/x/../../report", "a/.GIT/hooks"] {
+            assert!(is_inside_git_dir(Path::new(dir)), "{dir}");
+        }
+        for dir in ["", "report", "../reports", ".github/report", "x.git/report"] {
+            assert!(!is_inside_git_dir(Path::new(dir)), "{dir}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let root = crate::testing::project(&[
+                (".git/HEAD", ""),
+                (".git/objects/x", ""),
+                (".git/refs/x", ""),
+                ("worktree/HEAD", ""),
+                ("worktree/commondir", ""),
+                ("bare/HEAD", ""),
+                ("bare/objects/x", ""),
+                ("bare/refs/x", ""),
+                ("bare/checkout/.git", "gitdir: ../worktrees/checkout"),
+            ]);
+            symlink(".git", root.join("report")).unwrap();
+            symlink("worktree", root.join("linked")).unwrap();
+            // Broken until a run makes the folder `missing`.
+            symlink("missing/../.git/refs", root.join("later")).unwrap();
+            // Nothing is there on this machine, and nothing of git either.
+            symlink("/nowhere/reports", root.join("broken")).unwrap();
+            symlink("circle", root.join("circle")).unwrap();
+            let from = |working_dir: &str, dir: &str| {
+                leads_into_git_dir(Path::new(dir), &root.join(working_dir))
+            };
+            let inside = |dir: &str| from("", dir);
+            for dir in [
+                "report",
+                "report/new/deep",
+                "missing/../report/refs/heads",
+                "missing/../later",
+                "linked",
+                "linked/new",
+                "bare/hooks",
+            ] {
+                assert!(inside(dir), "{dir}");
+            }
+            for dir in ["other", "missing/../other", "broken", "circle"] {
+                assert!(!inside(dir), "{dir}");
+            }
+            assert!(!from("bare/checkout", "report"));
+            assert!(from("bare/checkout", "../hooks"));
+            // `gitdir: .` makes git commands work next to the worktrees.
+            std::fs::write(root.join("bare/.git"), "gitdir: .").unwrap();
+            assert!(from("bare/checkout", "../hooks"));
+            // Sources a server hook unpacked have no `.git`.
+            std::fs::create_dir_all(root.join("bare/tmp/build")).unwrap();
+            assert!(!from("bare/tmp/build", "report"));
+            assert!(from("bare/tmp/build", "../../hooks"));
+            std::fs::rename(root.join(".git"), root.join("metadata")).unwrap();
+            symlink("metadata", root.join(".git")).unwrap();
+            assert!(inside("report/new"));
+            assert!(!inside("other"));
+            std::fs::remove_dir_all(&root).ok();
+        }
+    }
+}
+
 #[cfg(test)]
 mod report_name_tests {
     use super::report_name_problem;
@@ -564,6 +739,33 @@ mod report_name_tests {
             "gl-code-quality-report",
         ] {
             assert!(report_name_problem(name).is_some(), "{name:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod color_env_tests {
+    use super::env_disables_colors;
+
+    #[test]
+    fn colors_follow_no_color_force_color_and_the_terminal() {
+        // (NO_COLOR, FORCE_COLOR, stdout is a terminal) -> colors off
+        let cases = [
+            (None, None, true, false),
+            (None, None, false, true),
+            (Some("1"), None, true, true),
+            (Some(""), None, true, false),
+            (Some("1"), Some("1"), false, false),
+            (None, Some(""), false, false),
+            (None, Some("0"), true, true),
+            (None, Some("false"), true, true),
+        ];
+        for (no_color, force_color, terminal, off) in cases {
+            assert_eq!(
+                env_disables_colors(no_color, force_color, terminal),
+                off,
+                "NO_COLOR={no_color:?} FORCE_COLOR={force_color:?} terminal={terminal}"
+            );
         }
     }
 }

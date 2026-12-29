@@ -274,6 +274,167 @@ fn root_config_wins_over_dot_config_subfolder() {
 }
 
 #[test]
+fn a_discovered_config_that_does_not_parse_stops_the_run() {
+    // Going on with defaults would drop the file's threshold and ignores, and
+    // a CI gate would pass without them, so this exits 1 like --config does.
+    let dir = config_dir(
+        "broken-discovered-config",
+        &[
+            (".jscpd.json", "{\n  \"threshold\": 0,\n}\n"),
+            ("a.js", "const a = 1;\n"),
+        ],
+    );
+    let Some(output) = run_cpd_in_dir(&dir) else {
+        return;
+    };
+    std::fs::remove_dir_all(&dir).ok();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("config file .jscpd.json"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn a_broken_config_passed_over_for_a_good_one_is_only_a_warning() {
+    // The run uses the first config file that reads, and names the broken one.
+    let broken = "{\n  \"threshold\": 0,\n}\n";
+    for (name, good, used) in [
+        (
+            "broken-then-dot-config",
+            (".config/jscpd.json", "{ \"minTokens\": 10 }\n"),
+            ".config/jscpd.json",
+        ),
+        (
+            "broken-then-package-json",
+            ("package.json", "{ \"jscpd\": { \"minTokens\": 10 } }\n"),
+            "package.json",
+        ),
+    ] {
+        let dir = config_dir(
+            name,
+            &[(".jscpd.json", broken), good, ("a.js", "const a = 1;\n")],
+        );
+        let Some(output) = run_cpd_in_dir(&dir) else {
+            return;
+        };
+        std::fs::remove_dir_all(&dir).ok();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("Using config from {used}"))
+                && stderr.contains("config file .jscpd.json line 3"),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn config_files_that_all_fail_to_read_stop_the_run() {
+    // A .jscpd.json in UTF-16, as Windows PowerShell 5 writes `echo '{}' >
+    // .jscpd.json`, cannot be read; it is not a missing file.
+    let dir = config_dir(
+        "unreadable-configs",
+        &[
+            (".config/jscpd.json", "{ \"minTokens\": 10, }\n"),
+            ("a.js", "const a = 1;\n"),
+        ],
+    );
+    std::fs::write(dir.join(".jscpd.json"), b"\xff\xfe{\x00}\x00").unwrap();
+    let Some(output) = run_cpd_in_dir(&dir) else {
+        return;
+    };
+    std::fs::remove_dir_all(&dir).ok();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("config file .jscpd.json:")
+            && stderr.contains("config file .config/jscpd.json line 1"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn console_colors_follow_the_terminal_no_color_and_force_color() {
+    // The test reads cpd's stdout through a pipe, so it is not a terminal.
+    let (root, dir) = greet_root("console-colors", "src");
+    let run = |env: &[(&str, &str)]| {
+        let mut command = Command::new(cpd_bin());
+        command
+            .args([
+                "--min-tokens",
+                "10",
+                "--reporters",
+                "console,badge",
+                "--output",
+            ])
+            .arg(root.join("report"))
+            .arg(&dir)
+            .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let output = command.output().expect("failed to run cpd");
+        assert!(output.status.success(), "{env:?}: {output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let piped = run(&[]);
+    let forced = run(&[("FORCE_COLOR", "1")]);
+    let forced_off = run(&[("FORCE_COLOR", "0"), ("NO_COLOR", "")]);
+    let no_color_forced = run(&[("NO_COLOR", "1"), ("FORCE_COLOR", "1")]);
+    let flag_wins = {
+        let mut command = Command::new(cpd_bin());
+        let output = command
+            .args(["--min-tokens", "10", "--no-colors"])
+            .arg(&dir)
+            .env("FORCE_COLOR", "1")
+            .output()
+            .expect("failed to run cpd");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    std::fs::remove_dir_all(&root).ok();
+    for (name, text) in [
+        ("piped", &piped),
+        ("FORCE_COLOR=0", &forced_off),
+        ("--no-colors", &flag_wins),
+    ] {
+        assert!(text.contains("Found 1"), "{name}: {text}");
+        assert!(!text.contains('\x1b'), "{name}: {text}");
+    }
+    for (name, text) in [
+        ("FORCE_COLOR=1", &forced),
+        ("NO_COLOR=1 FORCE_COLOR=1", &no_color_forced),
+    ] {
+        assert!(text.contains("\x1b[1m"), "{name}: {text}");
+        assert!(text.contains("\x1b[32mBadge saved to"), "{name}: {text}");
+    }
+}
+
+#[test]
+fn a_package_json_that_does_not_parse_is_only_a_warning() {
+    // It may hold no jscpd section at all, so the run goes on.
+    let dir = config_dir(
+        "broken-package-json",
+        &[
+            ("package.json", "{ \"name\": \"x\", }\n"),
+            ("a.js", "const a = 1;\n"),
+        ],
+    );
+    let Some(output) = run_cpd_in_dir(&dir) else {
+        return;
+    };
+    std::fs::remove_dir_all(&dir).ok();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("config file package.json"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
 fn a_config_beside_the_scanned_path_is_not_read() {
     // `npx jscpd ../project` reads config from the working directory only; a
     // `.jscpd.json` inside the scanned project (fixtures/ has one with
@@ -568,6 +729,45 @@ fn cli_ignore_flag_accepted() {
     );
 }
 
+/// `--ignore` sees an absolute scan path, and the path of a config, as it
+/// sees the relative one: the folders above the working directory don't
+/// count (#1354).
+#[test]
+fn ignore_globs_see_an_absolute_scan_path_as_its_relative_form() {
+    let Some(_) = maybe_bin() else { return };
+    let (root, src) = greet_root("ignore-absolute-path", "proj/src");
+    let proj = root.join("proj");
+    let out = root.join("report");
+    let sources = |args: &[&str]| {
+        let _ = std::fs::remove_dir_all(&out);
+        let report = [
+            "--min-tokens",
+            "10",
+            "--reporters",
+            "json,silent",
+            "--output",
+            out.to_str().unwrap(),
+        ];
+        run_ok_in(&proj, &[args, &report].concat());
+        read_json(&out.join("jscpd-report.json"))["statistics"]["total"]["sources"].as_u64()
+    };
+    let absolute = src.to_str().unwrap();
+    assert_eq!(sources(&["src", "--ignore", "proj/**"]), Some(2));
+    assert_eq!(sources(&[absolute, "--ignore", "proj/**"]), Some(2));
+    assert_eq!(
+        sources(&[absolute, "--ignore", "src/b.js"]),
+        Some(1),
+        "a glob from the working directory still counts"
+    );
+    std::fs::write(
+        proj.join(".jscpd.json"),
+        r#"{"path": ["src"], "ignore": ["proj/**"]}"#,
+    )
+    .unwrap();
+    assert_eq!(sources(&[]), Some(2), "a path from the config");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn cli_ignore_pattern_flag_accepted() {
     let output = run_cpd(["--ignore-pattern", "function", "--reporters", "silent", "."])
@@ -596,6 +796,39 @@ fn cli_invalid_ignore_pattern_regex_warns() {
         "invalid regex must produce a warning, got: {}",
         stderr
     );
+}
+
+#[test]
+fn cli_ignore_takes_a_glob_with_alternatives_in_braces() {
+    let code = "function f(a, b) { return a * 2 + b; }\n".repeat(12);
+    let files = [
+        ("a.ts", code.as_str()),
+        ("a.test.ts", code.as_str()),
+        ("a.spec.ts", code.as_str()),
+        ("gen/b.ts", code.as_str()),
+    ];
+    let report = scan_scratch_json(
+        "ignore-braces",
+        &files,
+        &["--ignore", "**/*.{test,spec}.ts,**/gen/**"],
+    );
+    assert_eq!(report["statistics"]["total"]["sources"], 1);
+}
+
+#[test]
+fn cli_invalid_glob_warns() {
+    for flag in ["--ignore", "--pattern"] {
+        let output =
+            run_cpd([flag, "src/{a", "--reporters", "silent", "."]).expect("cpd binary must exist");
+        assert!(output.status.success(), "{flag}: got {}", output.status);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "Warning: {flag}: invalid glob 'src/{{a' is skipped"
+            )),
+            "{flag}: got: {stderr}"
+        );
+    }
 }
 
 /// Regression: config-file `ignorePattern` entries without glob characters used
@@ -650,6 +883,66 @@ fn config_ignore_pattern_without_glob_chars_is_applied() {
         "plain ignorePattern entries from the config file must remove the clone, got: {with}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clone that reaches back to where its two files start to agree (issue
+/// #1319) is not reported a second time by the windows inside it: the two
+/// protobuf fixtures, which differ in names only, give two clones that don't
+/// overlap under `--ignore-identifiers`.
+#[test]
+fn a_clone_is_not_reported_again_over_its_own_lines() {
+    if maybe_bin().is_none() {
+        return;
+    }
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/protobuf");
+    let dir = std::env::temp_dir().join(format!("cpd-reach-back-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!("cpd-reach-back-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["file1.proto", "file2.proto"] {
+        std::fs::copy(fixtures.join(name), dir.join(name)).unwrap();
+    }
+    let (json, _) = scan_json(&dir, &out, &["--min-tokens", "50", "--ignore-identifiers"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&out);
+    let lines: Vec<(u64, u64)> = json["duplicates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["firstFile"]["start"].as_u64().unwrap(),
+                d["firstFile"]["end"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(lines, [(1, 44), (49, 103)]);
+}
+
+/// Two scan paths with a file of one name each: the report tells them apart
+/// by their folders (#1324).
+#[test]
+fn files_of_one_name_in_two_scan_paths_keep_their_folders() {
+    if maybe_bin().is_none() {
+        return;
+    }
+    let demo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures/same-name-demo");
+    let out = std::env::temp_dir().join(format!("cpd-same-name-{}", std::process::id()));
+    let billing = demo.join("billing");
+    let (json, _) = scan_json(&demo.join("returns"), &out, &[billing.to_str().unwrap()]);
+    let _ = std::fs::remove_dir_all(&out);
+    // Windows writes its own separator.
+    let name = |file: &serde_json::Value| file["name"].as_str().unwrap().replace('\\', "/");
+    let names: Vec<(String, String)> = json["duplicates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (name(&d["firstFile"]), name(&d["secondFile"])))
+        .collect();
+    assert_eq!(
+        names,
+        [("billing/rates.js".into(), "returns/rates.js".into())]
+    );
 }
 
 /// Type-2 detection (issue #998): renamed identifiers are only a clone with
@@ -2419,6 +2712,78 @@ fn report_snippets_populated_when_scan_root_differs_from_cwd() {
 }
 
 #[test]
+fn sarif_paths_start_at_the_repository_root_with_git_root() {
+    // #1353: a run inside a package of a monorepo wrote `src/a.js`, and
+    // GitHub code scanning looked for it at the root of the repository.
+    if maybe_bin().is_none() {
+        return;
+    }
+    let (root, package) = greet_root("sarif-git-root", "packages/app/src");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let package = package.parent().unwrap();
+    let uris = |extra: &[&str]| {
+        let out = root.join(format!("report{}", extra.len()));
+        let mut args = vec!["src", "--min-tokens", "10", "--reporters", "sarif"];
+        args.extend_from_slice(extra);
+        args.extend(["--output", out.to_str().unwrap()]);
+        run_ok_in(package, &args);
+        let parsed = read_json(&out.join("jscpd-report.sarif"));
+        let mut uris: Vec<String> = parsed["runs"][0]["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["location"]["uri"].as_str().unwrap().to_string())
+            .collect();
+        uris.sort();
+        uris
+    };
+    let from_package = uris(&[]);
+    let from_root = uris(&["--git-root"]);
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(from_package, ["src/a.js", "src/b.js"]);
+    assert_eq!(
+        from_root,
+        ["packages/app/src/a.js", "packages/app/src/b.js"]
+    );
+}
+
+#[test]
+fn codeclimate_paths_start_where_gitlab_looks_for_them() {
+    // `jscpd ./src` wrote `a.js`, and GitLab looks for a path at the root of
+    // the repository, so the merge request widget had no file to annotate.
+    if maybe_bin().is_none() {
+        return;
+    }
+    let (root, package) = greet_root("codeclimate-paths", "packages/app/src");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let package = package.parent().unwrap();
+    let paths = |extra: &[&str]| {
+        let out = root.join(format!("report{}", extra.len()));
+        let mut args = vec!["src", "--min-tokens", "10", "--reporters", "codeclimate"];
+        args.extend_from_slice(extra);
+        args.extend(["--output", out.to_str().unwrap()]);
+        run_ok_in(package, &args);
+        let issues = read_json(&out.join("gl-code-quality-report.json"));
+        let mut paths: Vec<String> = issues
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["location"]["path"].as_str().unwrap().to_string())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let from_package = paths(&[]);
+    let from_root = paths(&["--git-root"]);
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(from_package, ["src/a.js", "src/b.js"]);
+    assert_eq!(
+        from_root,
+        ["packages/app/src/a.js", "packages/app/src/b.js"]
+    );
+}
+
+#[test]
 fn sarif_includes_original_uri_base_ids() {
     if maybe_bin().is_none() {
         return;
@@ -2460,9 +2825,11 @@ fn sarif_includes_original_uri_base_ids() {
     let uri = run["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
         .as_str()
         .unwrap_or("");
+    // #1353: the URI starts at the working directory, where GitHub code
+    // scanning looks for it, not at the scanned folder.
     assert!(
-        uri == "a.js" || uri == "b.js",
-        "SARIF artifact URI must be scan-root-relative, got: {}",
+        uri == "pkg/a.js" || uri == "pkg/b.js",
+        "SARIF artifact URI must be relative to the working directory, got: {}",
         uri
     );
 
@@ -2507,8 +2874,8 @@ fn codeclimate_reporter_writes_code_quality_report() {
         assert_eq!(issue["severity"], "minor");
         let path = issue["location"]["path"].as_str().unwrap_or("");
         assert!(
-            path == "a.js" || path == "b.js",
-            "path must be scan-root-relative, got: {}",
+            path == "src/a.js" || path == "src/b.js",
+            "path must be relative to the working directory, got: {}",
             path
         );
         assert!(issue["location"]["lines"]["begin"].is_u64());
@@ -3088,7 +3455,9 @@ fn setup_baseline_scan(suffix: &str) -> (PathBuf, PathBuf) {
 
 /// Add a second, distinct duplicated pair to the scan dir.
 fn add_new_duplicate(scan: &std::path::Path) {
-    let body = dup_function("fresh").replace("alpha", "omega");
+    let body = dup_function("fresh")
+        .replace("alpha", "omega")
+        .replace("fifth", "sixth");
     std::fs::write(scan.join("c.js"), &body).unwrap();
     std::fs::write(scan.join("d.js"), &body).unwrap();
 }
@@ -3103,6 +3472,52 @@ fn run_baseline_cpd(scan: &std::path::Path, baseline: &std::path::Path, extra: &
     args.extend_from_slice(extra);
     args.push(scan.to_str().unwrap());
     run_cpd(args).expect("cpd binary must exist")
+}
+
+/// #1339: a comment that cuts one copy of a clone to exactly `--min-lines`
+/// lines, and a third copy in the same change. The cut clone was dropped,
+/// the third copy took the old clone's place and the gate passed.
+#[test]
+fn a_third_copy_does_not_take_the_place_of_a_cut_clone() {
+    let root = baseline_tmp_dir("third-copy");
+    let scan = root.join("src");
+    std::fs::create_dir_all(&scan).unwrap();
+    let baseline = root.join("baseline.json");
+    let block = |comment_on: Option<usize>| -> String {
+        (0..8)
+            .map(|i| {
+                let comment = if comment_on == Some(i) {
+                    "  # note"
+                } else {
+                    ""
+                };
+                format!(
+                    "print(\"row-{i}\", sum(range({})), hex({})){comment}\n",
+                    i + 1,
+                    i + 100
+                )
+            })
+            .collect()
+    };
+    let args = ["--format", "python", "--mode", "mild"];
+    std::fs::write(scan.join("a.py"), block(None)).unwrap();
+    std::fs::write(scan.join("b.py"), block(None)).unwrap();
+    let update = [&args[..], &["--update-baseline", "--reporters", "silent"]].concat();
+    assert!(run_baseline_cpd(&scan, &baseline, &update).status.success());
+
+    std::fs::write(scan.join("b.py"), block(Some(4))).unwrap();
+    std::fs::write(scan.join("c.py"), block(None)).unwrap();
+    let gate = [
+        &args[..],
+        &["--fail-on-new-clones", "--reporters", "silent"],
+    ]
+    .concat();
+    let output = run_baseline_cpd(&scan, &baseline, &gate);
+    assert!(
+        !output.status.success(),
+        "a third copy must fail the gate, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -3122,7 +3537,7 @@ fn update_baseline_creates_file_and_prints_counts() {
     );
     let content = std::fs::read_to_string(&baseline).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&content).unwrap();
-    assert_eq!(parsed["version"], 1);
+    assert_eq!(parsed["version"], 2);
     assert_eq!(parsed["fingerprints"].as_object().unwrap().len(), 1);
 }
 
@@ -3284,6 +3699,289 @@ fn console_marks_new_clones() {
     assert!(
         stdout.contains("Found 2 clones (1 new)."),
         "found-count must include new count, got: {stdout}"
+    );
+}
+
+#[test]
+fn baseline_ignores_edit_before_clone_on_start_line() {
+    let root = baseline_tmp_dir("edge-start");
+    let scan = root.join("src");
+    std::fs::create_dir_all(&scan).unwrap();
+    let baseline = root.join("baseline.json");
+
+    let shared_body = concat!(
+        "} function shared(alpha: number, beta: number) {\n",
+        "  const first = alpha * beta + 1;\n",
+        "  const second = first - alpha / beta;\n",
+        "  const third = second + beta * beta;\n",
+        "  const fourth = third - first + alpha;\n",
+        "  return fourth + third + second + first;\n",
+        "}\n",
+    );
+    std::fs::write(
+        scan.join("a.ts"),
+        format!("function leadA(x: number) {{ return x + 1; {shared_body}"),
+    )
+    .unwrap();
+    std::fs::write(
+        scan.join("b.ts"),
+        format!("function leadB(z: number) {{ return z * 9; {shared_body}"),
+    )
+    .unwrap();
+
+    let init = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--update-baseline", "--reporters", "silent"],
+    );
+    assert!(init.status.success());
+
+    // Edit only the code on line 1 that sits *before* the clone starts.
+    std::fs::write(
+        scan.join("a.ts"),
+        format!("function leadA(x: number) {{ return x + 2; {shared_body}"),
+    )
+    .unwrap();
+
+    let output = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--fail-on-new-clones", "--reporters", "silent"],
+    );
+    assert!(
+        output.status.success(),
+        "edit before clone on its start line must not mark it new, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn baseline_ignores_edit_after_clone_on_end_line() {
+    let root = baseline_tmp_dir("edge-end");
+    let scan = root.join("src");
+    std::fs::create_dir_all(&scan).unwrap();
+    let baseline = root.join("baseline.json");
+
+    let shared_body = concat!(
+        "function shared(alpha: number, beta: number) {\n",
+        "  const first = alpha * beta + 1;\n",
+        "  const second = first - alpha / beta;\n",
+        "  const third = second + beta * beta;\n",
+        "  const fourth = third - first + alpha;\n",
+        "  return fourth + third + second + first;\n",
+        "}",
+    );
+    std::fs::write(
+        scan.join("a.ts"),
+        format!("{shared_body} const tailA = y.trim();\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        scan.join("b.ts"),
+        format!("{shared_body} const tailB = other.toLowerCase();\n"),
+    )
+    .unwrap();
+
+    let init = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--update-baseline", "--reporters", "silent"],
+    );
+    assert!(init.status.success());
+
+    // Edit only the code on the last line that sits *after* the clone ends.
+    std::fs::write(
+        scan.join("a.ts"),
+        format!("{shared_body} const tailA = y.trimEnd();\n"),
+    )
+    .unwrap();
+
+    let output = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--fail-on-new-clones", "--reporters", "silent"],
+    );
+    assert!(
+        output.status.success(),
+        "edit after clone on its end line must not mark it new, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn baseline_ignores_reindentation_of_both_copies() {
+    let (scan, baseline) = setup_baseline_scan("reindent");
+    let init = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--update-baseline", "--reporters", "silent"],
+    );
+    assert!(init.status.success());
+
+    let indented: String = dup_function("known")
+        .lines()
+        .map(|l| format!("    {l}\n"))
+        .collect();
+    std::fs::write(scan.join("a.js"), &indented).unwrap();
+    std::fs::write(scan.join("b.js"), &indented).unwrap();
+
+    let output = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--fail-on-new-clones", "--reporters", "silent"],
+    );
+    assert!(
+        output.status.success(),
+        "re-indenting both copies must not mark the clone new, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn baseline_ignores_comments_inside_clone() {
+    let root = baseline_tmp_dir("comments");
+    let scan = root.join("src");
+    std::fs::create_dir_all(&scan).unwrap();
+    let baseline = root.join("baseline.json");
+
+    let base_py = concat!(
+        "def compute(alpha, beta, gamma):\n",
+        "    first = alpha * beta + gamma\n",
+        "    second = first - alpha / beta\n",
+        "    third = second + gamma * gamma\n",
+        "    fourth = third - first + alpha\n",
+        "    fifth = fourth * second - beta\n",
+        "    return fifth + fourth + third + second + first\n",
+    );
+    std::fs::write(scan.join("a.py"), base_py).unwrap();
+    std::fs::write(scan.join("b.py"), base_py).unwrap();
+
+    let init = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &[
+            "--mode",
+            "weak",
+            "--update-baseline",
+            "--reporters",
+            "silent",
+        ],
+    );
+    assert!(init.status.success());
+
+    let commented_py = base_py.replace(
+        "    second = first - alpha / beta\n",
+        "    second = first - alpha / beta  # explain why\n",
+    );
+    std::fs::write(scan.join("a.py"), &commented_py).unwrap();
+    std::fs::write(scan.join("b.py"), &commented_py).unwrap();
+
+    let output = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &[
+            "--mode",
+            "weak",
+            "--fail-on-new-clones",
+            "--reporters",
+            "silent",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "adding comments inside a clone must not mark it new, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn baseline_still_marks_real_code_edit_inside_clone_as_new() {
+    let (scan, baseline) = setup_baseline_scan("real-edit");
+    let init = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--update-baseline", "--reporters", "silent"],
+    );
+    assert!(init.status.success());
+
+    let edited = dup_function("known").replace("alpha * beta + gamma", "alpha * beta - gamma");
+    std::fs::write(scan.join("a.js"), &edited).unwrap();
+    std::fs::write(scan.join("b.js"), &edited).unwrap();
+
+    let output = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--fail-on-new-clones", "--reporters", "silent"],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "changing a real code token inside the clone must mark it new"
+    );
+}
+
+/// #1359: the ai report marks the new clones, --new-only lists them alone
+/// and keeps the totals and the gate of every clone.
+#[test]
+fn new_only_lists_the_new_clones_and_ai_marks_them() {
+    let (scan, baseline) = setup_baseline_scan("new-only");
+    run_baseline_cpd(
+        &scan,
+        &baseline,
+        &["--update-baseline", "--reporters", "silent"],
+    );
+    add_new_duplicate(&scan);
+
+    let ai = run_baseline_cpd(&scan, &baseline, &["--reporters", "ai", "--no-colors"]);
+    let stdout = String::from_utf8_lossy(&ai.stdout);
+    let marked: Vec<&str> = stdout.lines().filter(|l| l.ends_with(" [new]")).collect();
+    assert_eq!(marked.len(), 1, "ai must mark the new clone, got: {stdout}");
+    assert!(marked[0].contains("c.js"), "got: {stdout}");
+    assert!(stdout.contains("2 clones (1 new)"), "got: {stdout}");
+
+    let only = run_baseline_cpd(
+        &scan,
+        &baseline,
+        &[
+            "--new-only",
+            "--fail-on-new-clones",
+            "--reporters",
+            "console,json",
+            "--no-colors",
+            "--output",
+            scan.parent().unwrap().join("report").to_str().unwrap(),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&only.stdout);
+    assert_eq!(
+        only.status.code(),
+        Some(1),
+        "the gate still counts: {stdout}"
+    );
+    assert_eq!(stdout.matches("[NEW]").count(), 1, "got: {stdout}");
+    assert!(
+        !stdout.contains("a.js"),
+        "the known clone is left out: {stdout}"
+    );
+    let report =
+        std::fs::read_to_string(scan.parent().unwrap().join("report/jscpd-report.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(json["duplicates"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        json["statistics"]["total"]["clones"], 2,
+        "totals count every clone"
+    );
+}
+
+#[test]
+fn new_only_without_a_baseline_is_an_error() {
+    let (scan, _baseline) = setup_baseline_scan("new-only-alone");
+    let output = run_cpd(["--new-only", scan.to_str().unwrap()]).expect("cpd binary must exist");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--new-only requires"),
+        "got: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -5028,6 +5726,71 @@ fn min_duplicated_lines_is_hidden_from_help() {
 }
 
 #[test]
+fn max_lines_help_says_it_skips_files() {
+    let output = run_cpd(["--help"]).expect("cpd binary must exist");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("Skip files with more than MAX_LINES lines"),
+        "--max-lines drops whole files, --help should say so, got: {help}"
+    );
+}
+
+#[test]
+fn files_over_max_size_and_max_lines_are_named_in_a_warning() {
+    let long = format!("{GREET_DUP}{}", "let x = 1;\n".repeat(30));
+    let mut files = vec![
+        ("a.js", GREET_DUP),
+        ("b.js", GREET_DUP),
+        ("long.js", long.as_str()),
+    ];
+    let big: Vec<(String, String)> = (0..7)
+        .map(|i| (format!("big{i}.js"), "let y = 2;\n".repeat(200)))
+        .collect();
+    files.extend(
+        big.iter()
+            .map(|(name, text)| (name.as_str(), text.as_str())),
+    );
+    let dir = config_dir("skipped-warning", &files);
+    let output = run_cpd([
+        dir.to_str().unwrap(),
+        "--max-size",
+        "1kb",
+        "--max-lines",
+        "20",
+        "--reporters",
+        "silent",
+    ])
+    .expect("cpd binary must exist");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(
+            "Warning: jscpd skipped 7 files larger than --max-size 1kb: big0.js, big1.js, big2.js, big3.js, big4.js and 2 more"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .contains("Warning: jscpd skipped 1 file with more than --max-lines 20 lines: long.js"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_scan_within_the_limits_has_no_skipped_warning() {
+    let dir = config_dir(
+        "no-skipped-warning",
+        &[("a.js", GREET_DUP), ("b.js", GREET_DUP)],
+    );
+    let output =
+        run_cpd([dir.to_str().unwrap(), "--reporters", "silent"]).expect("cpd binary must exist");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("skipped"), "{stderr}");
+}
+
+#[test]
 fn an_invalid_mode_warns_and_the_scan_runs_in_mild_mode() {
     let dir = config_dir("mode-invalid", &[("a.js", GREET_DUP), ("b.js", GREET_DUP)]);
     let (code, stderr) = run_scratch(
@@ -5327,4 +6090,304 @@ fn the_dashboard_says_it_ignores_the_report_name() {
         ),
         "{stderr}"
     );
+}
+
+/// Issue #1302: `--similarity` must produce the exact same clone pairs across
+/// repeated runs and worker counts so `--baseline` never reports spurious new
+/// clones on an unchanged tree.
+#[test]
+fn similarity_and_baseline_stay_deterministic_across_runs_and_workers() {
+    if maybe_bin().is_none() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("cpd-1302-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    let same_a = ["_a1 a1 T1", "_a2 a2 T2", "_a3 a3 T3", "_c c C", "_a4 a4 T4"];
+    let same_b = [
+        "_b1 b1 U1",
+        "_b2 b2 U2",
+        "_b3 b3 U3",
+        "_b4 b4 U4",
+        "_b5 b5 U5",
+    ];
+    let constructors: Vec<[&str; 5]> = vec![
+        ["_p1 p1 P1", "_p2 p2 P2", "_c c C", "_p3 p3 P3", "_p4 p4 P4"],
+        same_a,
+        same_a,
+        [
+            "_d1 d1 D1",
+            "_d2 d2 D2",
+            "_d3 d3 D3",
+            "_d4 d4 D4",
+            "_d5 d5 D5",
+        ],
+        [
+            "_d1 d1 D1",
+            "_e2 e2 E2",
+            "_e3 e3 E3",
+            "_d4 d4 D4",
+            "_e5 e5 E5",
+        ],
+        same_b,
+        same_b,
+        same_b,
+        same_b,
+        ["_p1 p1 Q1", "_q2 q2 Q2", "_q3 q3 Q3", "_c c C", "_a4 a4 T4"],
+    ];
+    for (index, rows) in constructors.iter().enumerate() {
+        let fields: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.split_whitespace().collect())
+            .collect();
+        let params = fields
+            .iter()
+            .map(|f| format!("{}: {}", f[1], f[2]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = fields
+            .iter()
+            .map(|f| format!("        self.{} = {}\n", f[0], f[1]))
+            .collect::<String>();
+        std::fs::write(
+            src.join(format!("service_{index}.py")),
+            format!("class Service{index}:\n    def __init__(self, *, {params}) -> None:\n{body}"),
+        )
+        .unwrap();
+    }
+
+    let baseline_path = root.join(".jscpd-baseline.json");
+    let report_dir = root.join("report");
+    let config_path = root.join(".jscpd.json");
+    std::fs::write(
+        &config_path,
+        serde_json::json!({
+            "format": ["python"],
+            "similarity": 1,
+            "minNodes": 50,
+            "kind": ["ast"],
+            "reporters": ["json", "silent"],
+            "output": report_dir,
+            "baseline": baseline_path,
+            "failOnNewClones": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run_once = |extra: &[&str]| -> (Output, serde_json::Value) {
+        let report_file = report_dir.join("jscpd-report.json");
+        let _ = std::fs::remove_file(&report_file);
+        let mut cmd = Command::new(maybe_bin().unwrap());
+        cmd.current_dir(&root)
+            .arg("--config")
+            .arg(&config_path)
+            .args(extra)
+            .arg(&src);
+        let out = cmd.output().expect("failed to run cpd");
+        let json = serde_json::from_str(&std::fs::read_to_string(&report_file).unwrap()).unwrap();
+        (out, json)
+    };
+
+    let pair_signatures = |json: &serde_json::Value| -> Vec<serde_json::Value> {
+        json["duplicates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "format": d["format"],
+                    "kind": d["kind"],
+                    "method": d["method"],
+                    "similarity": d["similarity"],
+                    "first": {
+                        "name": d["firstFile"]["name"],
+                        "startLoc": d["firstFile"]["startLoc"],
+                        "endLoc": d["firstFile"]["endLoc"],
+                        "nodes": d["firstFile"]["nodes"],
+                    },
+                    "second": {
+                        "name": d["secondFile"]["name"],
+                        "startLoc": d["secondFile"]["startLoc"],
+                        "endLoc": d["secondFile"]["endLoc"],
+                        "nodes": d["secondFile"]["nodes"],
+                    },
+                })
+            })
+            .collect()
+    };
+
+    let (init_out, init_json) = run_once(&["--workers", "1", "--update-baseline"]);
+    assert!(
+        init_out.status.success(),
+        "initial --update-baseline failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert_eq!(init_json["duplicates"].as_array().unwrap().len(), 5);
+    let expected_baseline = std::fs::read_to_string(&baseline_path).unwrap();
+
+    let (first_check_out, first_check_json) = run_once(&["--workers", "1"]);
+    assert!(
+        first_check_out.status.success(),
+        "initial baseline check failed: {}",
+        String::from_utf8_lossy(&first_check_out.stderr)
+    );
+    assert_eq!(
+        pair_signatures(&init_json),
+        pair_signatures(&first_check_json),
+        "similarity partners changed between baseline creation and first baseline check"
+    );
+    let expected_dups = first_check_json["duplicates"].clone();
+    assert_eq!(expected_dups.as_array().unwrap().len(), 5);
+    assert_eq!(first_check_json["statistics"]["total"]["newClones"], 0);
+
+    for (workers, runs) in [("1", 15), ("4", 5)] {
+        for run_idx in 0..runs {
+            let (out, json) = run_once(&["--workers", workers]);
+            assert!(
+                out.status.success(),
+                "workers={workers} run={run_idx} failed baseline gate: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                json["duplicates"], expected_dups,
+                "workers={workers} run={run_idx} duplicates drifted"
+            );
+            assert_eq!(
+                json["statistics"]["total"]["newClones"], 0,
+                "workers={workers} run={run_idx} reported new clones"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&baseline_path).unwrap(),
+        expected_baseline
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A scanned repository can commit links where the reports go; no reporter
+/// writes through them (GHSA-x7fq-hvcv-7m6q).
+#[cfg(unix)]
+#[test]
+fn no_report_is_written_through_a_link() {
+    let root = std::env::temp_dir().join(format!("cpd-report-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let report = root.join("report");
+    std::fs::create_dir_all(&report).unwrap();
+    std::fs::write(root.join("a.js"), "const a = 1;\n").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(cpd_bin())
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("failed to run cpd")
+    };
+    let runs: [&[&str]; 3] = [
+        &[
+            ".",
+            "-r",
+            "json,csv,xml,html,markdown,sarif,badge,edn,codeclimate,openmetrics",
+        ],
+        &[".", "--dead-code", "-r", "json,csv,xml,html,markdown,sarif"],
+        &[".", "--dashboard", "-r", "json,html,markdown"],
+    ];
+    // The first pass shows which files the reports are; each of them is then
+    // a link to the same target.
+    let run_all = || {
+        for args in runs {
+            let out = run(args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{args:?}: {stderr}");
+        }
+    };
+    run_all();
+    let files: Vec<PathBuf> = std::fs::read_dir(&report)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(files.len() >= 15, "{files:?}");
+    let target = root.join("target");
+    std::fs::write(&target, "mine").unwrap();
+    for file in &files {
+        std::fs::remove_file(file).unwrap();
+        std::os::unix::fs::symlink(&target, file).unwrap();
+    }
+    run_all();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
+    for file in &files {
+        let meta = std::fs::symlink_metadata(file).unwrap();
+        assert!(meta.is_file(), "{} is still a link", file.display());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The config file comes with the scanned repository, the flag does not.
+#[test]
+fn only_the_flag_can_send_reports_into_a_git_folder() {
+    let root = std::env::temp_dir().join(format!("cpd-report-in-git-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join("a.js"), "const a = 1;\n").unwrap();
+    std::fs::write(
+        root.join(".jscpd.json"),
+        r#"{"reporters": ["json"], "output": ".git/x"}"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(cpd_bin())
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("failed to run cpd")
+    };
+    // From inside `.git`, a folder that doesn't exist yet has no `.git` in
+    // its own path.
+    std::fs::write(
+        root.join(".git/.jscpd.json"),
+        r#"{"reporters": ["json"], "output": "report"}"#,
+    )
+    .unwrap();
+    let inside = Command::new(cpd_bin())
+        .arg("../a.js")
+        .current_dir(root.join(".git"))
+        .output()
+        .expect("failed to run cpd");
+    assert!(!inside.status.success());
+    assert!(!root.join(".git/report").exists());
+
+    let refused = run(&["."]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("inside a .git folder"), "{stderr}");
+    assert!(!root.join(".git/x").exists());
+    assert!(run(&[".", "--output", ".git/x"]).status.success());
+    assert!(root.join(".git/x/jscpd-report.json").is_file());
+
+    // --changed writes the baseline file without another flag.
+    let config = r#"{"reporters": ["silent"], "baseline": ".git/config"}"#;
+    std::fs::write(root.join(".jscpd.json"), config).unwrap();
+    std::fs::write(root.join(".git/config"), "mine").unwrap();
+    let refused = run(&[".", "--changed"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("baseline: "), "{stderr}");
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    let kept = std::fs::read_to_string(root.join(".git/config")).unwrap();
+    assert_eq!(kept, "mine");
+    // The file is replaced where it stands, so a link to a harmless one from
+    // inside `.git` doesn't make it harmless.
+    #[cfg(unix)]
+    {
+        std::fs::rename(root.join(".git/config"), root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink("../elsewhere", root.join(".git/config")).unwrap();
+        std::os::unix::fs::symlink(".git", root.join("alias")).unwrap();
+        std::fs::write(root.join(".jscpd.json"), config.replace(".git", "alias")).unwrap();
+        let refused = run(&[".", "--changed"]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("baseline: "), "{stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }
